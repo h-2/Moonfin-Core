@@ -823,6 +823,91 @@ EOF
   fi
 }
 
+# quick-sharun from Anylinux-AppImages, pinned to a commit and checked against
+# the hash of that revision. It pins and checks everything it downloads itself.
+QUICK_SHARUN_COMMIT="fe3fd90c8199206bec3e83ab154928835cb56930"
+QUICK_SHARUN_SHA256="8018db1f62c661c54be2aedef58af0573190ad6c96595ab1d48a57b49537fc87"
+
+# The regular AppImage leaves glibc, libstdc++, GTK and the rest of the skip
+# list to the host, so it only starts on systems at least as new as the build
+# host. This one carries all of them, glibc and its loader included, and sharun
+# starts the app through the bundled loader, so it also runs on older systems
+# such as Enterprise Linux 9 and under FreeBSD's Linux compatibility layer.
+# GPU and VA-API drivers still come from the host (USE_HOST_DRIVERS), the only
+# place they can match the kernel and the hardware.
+build_appimage_anylinux() {
+  echo "=== Building Anylinux AppImage ==="
+  local tool
+  for tool in curl sha256sum patchelf xvfb-run zsyncmake; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+      echo "Skipping Anylinux AppImage: $tool not found"
+      return 1
+    fi
+  done
+
+  local version="$(get_app_version)"
+  local appimage_name="${APP_NAME}_${PLATFORM_TAG}_Anylinux_v${version}.AppImage"
+  local work_dir="$TEMP_DIR/anylinux"
+
+  rm -rf "$work_dir"
+  mkdir -p "$work_dir/out"
+
+  local quick_sharun="$work_dir/quick-sharun.sh"
+  if ! curl -fsSL -o "$quick_sharun" \
+    "https://raw.githubusercontent.com/pkgforge-dev/Anylinux-AppImages/${QUICK_SHARUN_COMMIT}/useful-tools/quick-sharun.sh"; then
+    echo "Error: could not download quick-sharun." >&2
+    return 1
+  fi
+  if ! printf '%s  %s\n' "$QUICK_SHARUN_SHA256" "$quick_sharun" | sha256sum -c --quiet -; then
+    echo "Error: quick-sharun does not match its pinned hash." >&2
+    return 1
+  fi
+  chmod +x "$quick_sharun"
+
+  # quick-sharun follows the NEEDED entries itself, and runs the app for a few
+  # seconds to catch what it dlopens. libmpv and SQLite are opened through Dart
+  # FFI, so they are handed over with the rest of the seeds rather than left
+  # to that run.
+  local seed_libs
+  if ! seed_libs="$(runtime_seed_libs)"; then
+    return 1
+  fi
+  local deploy=( "$BUILD_DIR/moonfin" "$BUILD_DIR"/lib/*.so* )
+  mapfile -t -O "${#deploy[@]}" deploy <<< "$seed_libs"
+
+  create_desktop_file "$work_dir" "$version"
+  copy_icon "$work_dir"
+
+  local update_info="${APPIMAGE_ANYLINUX_UPDATE_INFO:-gh-releases-zsync|Moonfin-Client|Moonfin-Core|latest|${APP_NAME}_${PLATFORM_TAG}_Anylinux_v*.AppImage.zsync}"
+
+  if ! APPDIR="$work_dir/AppDir" \
+    OUTPATH="$work_dir/out" \
+    OUTNAME="$appimage_name" \
+    UPINFO="$update_info" \
+    VERSION="$version" \
+    DESKTOP="$work_dir/${APP_ID}.desktop" \
+    ICON="$work_dir/${APP_ID}.png" \
+    MAIN_BIN=moonfin \
+    USE_HOST_DRIVERS=1 \
+    OUTPUT_APPIMAGE=1 \
+    "$quick_sharun" "${deploy[@]}"; then
+    echo "Error: quick-sharun failed." >&2
+    return 1
+  fi
+
+  if [ ! -f "$work_dir/out/$appimage_name" ]; then
+    echo "Error: quick-sharun did not produce $appimage_name." >&2
+    ls -l "$work_dir/out" >&2
+    return 1
+  fi
+  mv "$work_dir/out/$appimage_name" "$REPO_ROOT/"
+  echo "✓ Created: $REPO_ROOT/$appimage_name"
+  if [ -f "$work_dir/out/$appimage_name.zsync" ]; then
+    mv "$work_dir/out/$appimage_name.zsync" "$REPO_ROOT/"
+    echo "✓ Created: $REPO_ROOT/$appimage_name.zsync"
+  fi
+}
+
 build_tarball() {
   echo "=== Building Tarball ==="
 
@@ -1610,6 +1695,7 @@ main() {
     all)
       build_tarball || true
       build_appimage || true
+      build_appimage_anylinux || true
       build_deb || true
       build_rpm || true
       build_snap || true
@@ -1620,6 +1706,9 @@ main() {
       ;;
     appimage)
       build_appimage
+      ;;
+    appimage-anylinux)
+      build_appimage_anylinux
       ;;
     deb)
       build_deb
@@ -1641,6 +1730,9 @@ Available formats:
   all          Build all package formats (default)
   tarball      Create tarball (.tar.gz)
   appimage     Create AppImage (requires appimagetool)
+  appimage-anylinux
+               Create AppImage that also carries glibc, for older systems
+               (requires curl, patchelf, xvfb-run and zsyncmake)
   deb          Create Debian package (requires dpkg-deb)
   rpm          Create RPM package (requires rpmbuild)
   snap         Create Snap package (requires snapcraft)

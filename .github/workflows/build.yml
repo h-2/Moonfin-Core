@@ -853,7 +853,8 @@ jobs:
           # glibc and libstdc++ are deliberately not bundled, so the build host
           # decides the oldest system the packages can run on. 24.04 puts that
           # floor at glibc 2.38 and gives it FFmpeg 6.1, the same as x64.
-          # Debian 12 (glibc 2.36) boards can use the Flatpak or Snap.
+          # Debian 12 (glibc 2.36) boards can use the Flatpak or Snap, or the
+          # Anylinux AppImage, which carries its own glibc.
           - arch: arm64
             runner: ubuntu-24.04-arm
             appimagetool_arch: aarch64
@@ -891,6 +892,7 @@ jobs:
             rpm \
             flatpak flatpak-builder \
             libfuse2 \
+            patchelf xvfb \
             zsync
 
       # The packages bundle a newer libmpv than the distro's 0.37 (see
@@ -959,6 +961,8 @@ jobs:
             "${PREFIX}_v*_system-libs.tar.gz"
             "${PREFIX}_v*.AppImage"
             "${PREFIX}_v*.AppImage.zsync"
+            "${PREFIX}_Anylinux_v*.AppImage"
+            "${PREFIX}_Anylinux_v*.AppImage.zsync"
             "${PREFIX}_v*.deb"
             "${PREFIX}_v*.rpm"
             "${PREFIX}_v*.snap"
@@ -990,11 +994,33 @@ jobs:
             ${{ matrix.artifact_prefix }}_v*.tar.gz
             ${{ matrix.artifact_prefix }}_v*.AppImage
             ${{ matrix.artifact_prefix }}_v*.AppImage.zsync
+            ${{ matrix.artifact_prefix }}_Anylinux_v*.AppImage
+            ${{ matrix.artifact_prefix }}_Anylinux_v*.AppImage.zsync
             ${{ matrix.artifact_prefix }}_v*.deb
             ${{ matrix.artifact_prefix }}_v*.rpm
             ${{ matrix.artifact_prefix }}_v*.snap
             ${{ matrix.artifact_prefix }}_v*.flatpak
           if-no-files-found: error
+
+      # The Anylinux AppImage exists to start on systems older than the build
+      # host, so it is launched on Enterprise Linux 9 (glibc 2.34).
+      - name: Launch the Anylinux AppImage on Enterprise Linux 9
+        env:
+          PREFIX: ${{ matrix.artifact_prefix }}
+        run: |
+          set -euo pipefail
+          appimage=( "${PREFIX}"_Anylinux_v*.AppImage )
+          docker run --rm -v "$PWD:/work" -w /work rockylinux/rockylinux:9 \
+            scripts/ci/launch-anylinux-appimage.sh "/work/${appimage[0]}" /work/anylinux-el9.xwd
+
+      # What the AppImage showed on Enterprise Linux 9 after 30 seconds, as an
+      # xwd image (magick anylinux-el9.xwd anylinux-el9.png converts it).
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: anylinux-el9-screenshot-${{ matrix.arch }}
+          path: anylinux-el9.xwd
+          if-no-files-found: warn
 
       # A snap can pack without errors and still fail to start.
       - name: Launch the snap
