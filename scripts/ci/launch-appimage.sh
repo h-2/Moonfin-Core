@@ -10,10 +10,17 @@
 # missing. With a second argument, the screen is saved there as an xwd image
 # just before the app is stopped. Xvfb keeps its framebuffer in that format
 # under -fbdir, so no screenshot tool is needed.
+#
+# With a third argument, webkit-probe (see webkit-probe.c) is then started
+# through the AppImage's own launcher in place of Moonfin, and has to load an
+# HTTPS page. None of these distros gets a WebKit installed, so that checks
+# the bundled one finds its helpers and injected bundle and can verify
+# certificates.
 set -euo pipefail
 
-APPIMAGE="${1:?usage: $0 APPIMAGE [SCREENSHOT]}"
+APPIMAGE="${1:?usage: $0 APPIMAGE [SCREENSHOT [WEBKIT_PROBE]]}"
 SCREENSHOT="${2:-}"
+PROBE="${3:-}"
 
 if command -v dnf >/dev/null; then
   # Installed by path where EL9 and Fedora name the packages differently.
@@ -22,7 +29,7 @@ if command -v dnf >/dev/null; then
     mesa-dri-drivers mesa-libEGL mesa-libGL libglvnd-gles mesa-libgbm libdrm \
     gtk3 libXScrnSaver libXv pulseaudio-libs alsa-lib \
     libwayland-client libwayland-cursor libwayland-egl libwayland-server \
-    openssl-libs systemd-libs > /dev/null
+    openssl-libs ca-certificates systemd-libs > /dev/null
 elif command -v apt-get >/dev/null; then
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -q > /dev/null
@@ -33,12 +40,12 @@ elif command -v apt-get >/dev/null; then
     libgl1-mesa-dri libegl1 libgl1 libgles2 libgbm1 libdrm2 \
     "$(pkg libgtk-3-0)" libxss1 libxv1 libpulse0 "$(pkg libasound2)" \
     libwayland-client0 libwayland-cursor0 libwayland-egl1 libwayland-server0 \
-    "$(pkg libssl3)" libsystemd0 > /dev/null
+    "$(pkg libssl3)" ca-certificates libsystemd0 > /dev/null
 elif command -v pacman >/dev/null; then
   pacman -Syu --noconfirm --needed -q \
     xorg-server-xvfb dbus xdg-user-dirs \
     mesa libglvnd libdrm gtk3 libxss libxv libpulse alsa-lib wayland \
-    openssl systemd-libs > /dev/null
+    openssl ca-certificates systemd-libs > /dev/null
 else
   echo "No supported package manager in this container." >&2
   exit 1
@@ -68,3 +75,17 @@ if [ -n "$SCREENSHOT" ]; then
 fi
 kill "$app"
 cat launch.log
+
+if [ -n "$PROBE" ]; then
+  cp "$PROBE" squashfs-root/webkit-probe
+  chmod +x squashfs-root/webkit-probe
+  # The AppImage's launcher, with its last line starting the probe instead.
+  sed 's|^exec "$APPDIR/moonfin" "$@"$|exec "$APPDIR/webkit-probe" "$@"|' \
+    squashfs-root/AppRun > squashfs-root/AppRun-probe
+  if ! grep -q '^exec "$APPDIR/webkit-probe"' squashfs-root/AppRun-probe; then
+    echo "Could not point a copy of AppRun at the probe." >&2
+    exit 1
+  fi
+  chmod +x squashfs-root/AppRun-probe
+  dbus-run-session -- timeout 90 ./squashfs-root/AppRun-probe https://example.com/
+fi

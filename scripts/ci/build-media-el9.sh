@@ -22,14 +22,16 @@ FFMPEG_VERSION=n8.1.4
 LIBPLACEBO_VERSION=v7.387.0
 MPV_VERSION=v0.42.0
 MESON_VERSION=1.13.1
+GLIB_NETWORKING_VERSION=2.68.3
+GLIB_NETWORKING_SHA256=d5e34ce6265e44537ffb6d7cccd3fedd0473bd39bf2a1d8a75272bbd598337b4
 
 install_deps() {
   dnf install -y -q dnf-plugins-core epel-release
   dnf config-manager --set-enabled crb
   dnf install -y -q \
-    git gcc gcc-c++ clang make cmake ninja-build pkgconf-pkg-config nasm diffutils \
+    git gcc gcc-c++ clang make cmake ninja-build pkgconf-pkg-config nasm diffutils xz \
     python3.12 python3.12-pip \
-    openssl-devel zlib-devel bzip2-devel xz-devel libxml2-devel \
+    openssl-devel zlib-devel bzip2-devel xz-devel libxml2-devel glib2-devel \
     libdav1d-devel zvbi-devel speex-devel nv-codec-headers vulkan-headers \
     libva-devel libvdpau-devel libdrm-devel mesa-libgbm-devel \
     mesa-libEGL-devel mesa-libGL-devel libglvnd-devel \
@@ -98,6 +100,21 @@ build() {
     -Ddrm=enabled -Dvaapi-drm=enabled \
     -Dc_link_args=-Wl,--exclude-libs,ALL
   meson install -C "$src/mpv/build" --quiet
+
+  # WebKit's network process gets TLS from a GIO module. EL9's links GnuTLS,
+  # which finds trusted certificates through p11-kit at EL9's paths, so a
+  # bundled copy would trust nothing on other distros. glib-networking's
+  # OpenSSL backend uses OpenSSL 3 like FFmpeg does: the system's, which knows
+  # its certificates, or the bundled fallback, which the launcher points at
+  # them. 2.68 is the release that matches EL9's GLib.
+  curl -fsSL -o "$src/glib-networking.tar.xz" \
+    "https://download.gnome.org/sources/glib-networking/${GLIB_NETWORKING_VERSION%.*}/glib-networking-$GLIB_NETWORKING_VERSION.tar.xz"
+  echo "$GLIB_NETWORKING_SHA256  $src/glib-networking.tar.xz" | sha256sum -c --quiet
+  tar -xf "$src/glib-networking.tar.xz" -C "$src"
+  meson setup "$src/glib-networking-build" "$src/glib-networking-$GLIB_NETWORKING_VERSION" \
+    --prefix="$prefix" --libdir=lib --buildtype=release \
+    -Dgnutls=disabled -Dopenssl=enabled -Dlibproxy=disabled -Dgnome_proxy=disabled
+  meson install -C "$src/glib-networking-build" --quiet
 
   # grep -q would stop reading early, and pipefail would then fail the check quietly.
   if nm -D --defined-only "$prefix/lib/libmpv.so.2" | grep ' pl_' >/dev/null; then

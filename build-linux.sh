@@ -495,6 +495,72 @@ bundle_fallback_openssl() {
     > "$dest_lib/openssl/openssl.cnf"
 }
 
+# WebKit runs web content in helper programs (WebKitWebProcess and friends)
+# that it starts from a folder fixed when it was built, and loads its injected
+# bundle from another. Neither exists on a system without that same WebKit, so
+# the AppImage and the bundled tarball carry both. The injected bundle's folder
+# can be set at runtime (WEBKIT_INJECTED_BUNDLE_PATH), the helpers' cannot, so
+# the bundled libwebkit2gtk gets the helpers' folder rewritten to
+# /proc/self/fd/9, padded with slashes to the same length. The launchers open
+# file descriptor 9 on the bundled folder before starting Moonfin, and WebKit
+# starts its helpers with inherited descriptors, so the path leads there from
+# whichever process resolves it. This also works on FreeBSD's Linux layer.
+#
+# WebKit's network process gets TLS from a GIO module. The modules named in
+# MOONFIN_GIO_MODULES (glib-networking's OpenSSL backend, see
+# build-media-el9.sh) go to lib/gio/modules, which the launchers load.
+#
+# The deb and rpm don't call this: they depend on the system's WebKit, whose
+# helpers are where it looks.
+bundle_webkit_helpers() {
+  local bundle_dir="$1"
+  local webkit_lib helper_dir bundle_src module
+
+  webkit_lib="$(find "$bundle_dir/lib" -maxdepth 1 -type f -name 'libwebkit2gtk-4.*.so.*' | head -n1)"
+  if [ -z "$webkit_lib" ]; then
+    echo "Error: no libwebkit2gtk in $bundle_dir/lib to bundle the helpers for." >&2
+    return 1
+  fi
+
+  # The helpers' folder is a string of its own in the library, such as
+  # /usr/libexec/webkit2gtk-4.0 (EL9) or /usr/lib/x86_64-linux-gnu/webkit2gtk-4.1.
+  helper_dir="$(strings -a "$webkit_lib" | grep -E '^/[^ ]*/webkit2gtk-4\.[0-9]$' | head -n1)"
+  bundle_src="$(strings -a "$webkit_lib" | grep -E '^/[^ ]*/webkit2gtk-4\.[0-9]/injected-bundle/$' | head -n1)"
+  if [ -z "$helper_dir" ] || [ ! -x "$helper_dir/WebKitWebProcess" ] || [ ! -d "$bundle_src" ]; then
+    echo "Error: could not find WebKit's helpers (${helper_dir:-?}) or injected bundle (${bundle_src:-?})." >&2
+    return 1
+  fi
+
+  local dest="$bundle_dir/lib/webkit2gtk"
+  mkdir -p "$dest/injected-bundle" || return 1
+  cp -L "$helper_dir"/WebKit*Process "$dest/" || return 1
+  cp -L "$bundle_src"/*.so "$dest/injected-bundle/" || return 1
+
+  # The replacement has to be exactly as long as the original, and the
+  # original has to occur exactly once, so nothing else in the library moves
+  # or changes.
+  python3 - "$webkit_lib" "$helper_dir" << 'PY' || return 1
+import sys
+path, old = sys.argv[1], sys.argv[2].encode()
+new = b"/proc/self/fd/9"
+if len(new) > len(old):
+    sys.exit("WebKit's helper folder %s is too short to rewrite" % old.decode())
+new += b"/" * (len(old) - len(new))
+data = open(path, "rb").read()
+needle = old + b"\0"
+if data.count(needle) != 1:
+    sys.exit("expected %s exactly once in %s, found it %d times" % (old.decode(), path, data.count(needle)))
+open(path, "wb").write(data.replace(needle, new + b"\0"))
+PY
+  echo "Bundled WebKit's helpers; $(basename "$webkit_lib") now starts them from /proc/self/fd/9"
+
+  for module in ${MOONFIN_GIO_MODULES:-}; do
+    mkdir -p "$bundle_dir/lib/gio/modules" || return 1
+    cp -L "$module" "$bundle_dir/lib/gio/modules/" || return 1
+    echo "Bundled GIO module $(basename "$module")"
+  done
+}
+
 inject_linux_runtime_libs() {
   local bundle_dir="$1"
 
@@ -743,6 +809,7 @@ build_appimage() {
 
   cp -r "$BUILD_DIR"/* "$appimage_dir/"
   inject_linux_runtime_libs "$appimage_dir" || return 1
+  bundle_webkit_helpers "$appimage_dir" || return 1
 
   cat > "$appimage_dir/AppRun" << 'EOF'
 #!/bin/bash
@@ -800,6 +867,20 @@ if printf '%s\n' "$ldd_output" | grep -Eq '^[[:space:]]*lib(ssl|crypto)[.]so[.]3
     export SSL_CERT_DIR=/etc/ssl/certs
   fi
   ldd_output="$(LD_LIBRARY_PATH="$check_lib_path" ldd "$APPDIR/moonfin" 2>/dev/null || true)"
+fi
+
+# The bundled WebKit starts its helper programs from /proc/self/fd/9 (see
+# bundle_webkit_helpers in build-linux.sh), so descriptor 9 has to lead to
+# them. It stays open into Moonfin and from there into WebKit's helpers.
+if [ -d "$APPDIR/lib/webkit2gtk" ]; then
+  exec 9< "$APPDIR/lib/webkit2gtk"
+  export WEBKIT_INJECTED_BUNDLE_PATH="${WEBKIT_INJECTED_BUNDLE_PATH:-$APPDIR/lib/webkit2gtk/injected-bundle}"
+fi
+# TLS for WebKit, through OpenSSL like the rest of the bundle, also where the
+# system has another TLS module or none.
+if [ -d "$APPDIR/lib/gio/modules" ]; then
+  export GIO_EXTRA_MODULES="$APPDIR/lib/gio/modules${GIO_EXTRA_MODULES:+:$GIO_EXTRA_MODULES}"
+  export GIO_USE_TLS="${GIO_USE_TLS:-openssl}"
 fi
 
 # Only "libfoo.so => not found" lines name a missing library. Symbol version
@@ -988,6 +1069,20 @@ if printf '%s\n' "$ldd_output" | grep -Eq '^[[:space:]]*lib(ssl|crypto)[.]so[.]3
   ldd_output="$(LD_LIBRARY_PATH="$check_lib_path" ldd "$APPDIR/moonfin-bin" 2>/dev/null || true)"
 fi
 
+# The bundled WebKit starts its helper programs from /proc/self/fd/9 (see
+# bundle_webkit_helpers in build-linux.sh), so descriptor 9 has to lead to
+# them. It stays open into Moonfin and from there into WebKit's helpers.
+if [ -d "$APPDIR/lib/webkit2gtk" ]; then
+  exec 9< "$APPDIR/lib/webkit2gtk"
+  export WEBKIT_INJECTED_BUNDLE_PATH="${WEBKIT_INJECTED_BUNDLE_PATH:-$APPDIR/lib/webkit2gtk/injected-bundle}"
+fi
+# TLS for WebKit, through OpenSSL like the rest of the bundle, also where the
+# system has another TLS module or none.
+if [ -d "$APPDIR/lib/gio/modules" ]; then
+  export GIO_EXTRA_MODULES="$APPDIR/lib/gio/modules${GIO_EXTRA_MODULES:+:$GIO_EXTRA_MODULES}"
+  export GIO_USE_TLS="${GIO_USE_TLS:-openssl}"
+fi
+
 # Only "libfoo.so => not found" lines name a missing library. Symbol version
 # lines start with the binary path, so matching bare "not found" reports the
 # binary itself as missing.
@@ -1043,6 +1138,7 @@ EOF
   fi
   if [[ " $variants " == *" bundled "* ]]; then
     inject_linux_runtime_libs "$tar_dir" || return 1
+    bundle_webkit_helpers "$tar_dir" || return 1
     write_tarball_readme "$tar_dir" "$version" bundled
     tar -czf "$tarball_name" "moonfin-${version}"
     mv "$tarball_name" "$REPO_ROOT/"
