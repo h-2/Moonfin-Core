@@ -22,7 +22,7 @@ if command -v dnf >/dev/null; then
     mesa-dri-drivers mesa-libEGL mesa-libGL libglvnd-gles mesa-libgbm libdrm \
     gtk3 libXScrnSaver libXv pulseaudio-libs alsa-lib \
     libwayland-client libwayland-cursor libwayland-egl libwayland-server \
-    openssl-libs systemd-libs > /dev/null
+    openssl-libs systemd-libs libva > /dev/null
 elif command -v apt-get >/dev/null; then
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -q > /dev/null
@@ -33,12 +33,12 @@ elif command -v apt-get >/dev/null; then
     libgl1-mesa-dri libegl1 libgl1 libgles2 libgbm1 libdrm2 \
     "$(pkg libgtk-3-0)" libxss1 libxv1 libpulse0 "$(pkg libasound2)" \
     libwayland-client0 libwayland-cursor0 libwayland-egl1 libwayland-server0 \
-    "$(pkg libssl3)" libsystemd0 > /dev/null
+    "$(pkg libssl3)" libsystemd0 "$(pkg libva2)" "$(pkg libva-drm2)" "$(pkg libva-x11-2)" > /dev/null
 elif command -v pacman >/dev/null; then
   pacman -Syu --noconfirm --needed -q \
     xorg-server-xvfb dbus xdg-user-dirs \
     mesa libglvnd libdrm gtk3 libxss libxv libpulse alsa-lib wayland \
-    openssl systemd-libs > /dev/null
+    openssl systemd-libs libva > /dev/null
 else
   echo "No supported package manager in this container." >&2
   exit 1
@@ -62,6 +62,17 @@ if ! kill -0 "$app" 2>/dev/null; then
   echo "The AppImage quit with status $status before 30 seconds were up."
   exit 1
 fi
+
+# TEMP: which libva the app loaded, and with which driver path.
+for p in /proc/[0-9]*; do
+  case "$(readlink "$p/exe" 2>/dev/null)" in
+    */squashfs-root/moonfin)
+      echo "TEMP libva in $p:"; { grep -o '/[^ ]*libva[.-][^ ]*' "$p/maps" || true; } | sort -u
+      tr '\0' '\n' < "$p/environ" | grep '^LIBVA_DRIVERS_PATH=' || echo "LIBVA_DRIVERS_PATH unset"
+      ;;
+  esac
+done
+echo "TEMP system libva: $(ls /usr/lib*/libva.so.2.* /usr/lib/*-linux-gnu/libva.so.2.* 2>/dev/null | tr '\n' ' ')"
 
 if [ -n "$SCREENSHOT" ]; then
   cp /tmp/xvfb/Xvfb_screen0 "$SCREENSHOT"
